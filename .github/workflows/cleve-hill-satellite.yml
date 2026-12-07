@@ -1,0 +1,111 @@
+name: Cleve Hill satellite evidence
+on:
+  push:
+    branches: [investigation/cleve-hill-sentinel-20261207]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests rasterio numpy pillow planetary-computer
+      - name: Query and crop dated satellite observations
+        shell: bash
+        run: |
+          mkdir -p evidence
+          python -u - <<'PY'
+          import json, pathlib, hashlib, traceback
+          import requests, numpy as np, rasterio, planetary_computer as pc
+          from rasterio.warp import transform_bounds
+          from rasterio.vrt import WarpedVRT
+          from rasterio.transform import from_bounds
+          from rasterio.enums import Resampling
+          from PIL import Image
+          out=pathlib.Path('evidence')
+          bbox=[0.885,51.322,0.945,51.355]
+          bounds=transform_bounds('EPSG:4326','EPSG:32631',*bbox)
+          w,h=[int(np.ceil((bounds[i+2]-bounds[i])/20)) for i in range(2)]
+          transform=from_bounds(*bounds,w,h)
+          windows={'recent':'2026-11-20T00:00:00Z/2026-12-07T11:00:00Z','march':'2026-02-25T00:00:00Z/2026-03-10T23:59:59Z','summer':'2026-07-01T00:00:00Z/2026-07-31T23:59:59Z'}
+          sources=[('S2','https://earth-search.aws.element84.com/v1/search','sentinel-2-c1-l2a'),('S1','https://planetarycomputer.microsoft.com/api/stac/v1/search','sentinel-1-rtc')]
+          receipt={'bbox_lonlat':bbox,'crs':'EPSG:32631','bounds':bounds,'shape':[h,w],'pixel_spacing_approx_m':20,'credit':'Contains modified Copernicus Sentinel data 2026','searches':[],'crops':[],'warning':'Screening only. Solar panels, shadow, permanent ditches and radar geometry confound water detection. No flood classification or depth inferred.'}
+          def query(url,collection,period):
+              r=requests.get(url,params={'collections':collection,'bbox':','.join(map(str,bbox)),'datetime':period,'limit':100},timeout=45)
+              r.raise_for_status()
+              return r.json()
+          def band(item,key):
+              a=item['assets'][key]
+              url=a['href']
+              if 'blob.core.windows.net' in url: url=pc.sign(url)
+              with rasterio.Env(GDAL_HTTP_TIMEOUT=30,GDAL_HTTP_MAX_RETRY=1):
+                  with rasterio.open(url) as src:
+                      with WarpedVRT(src,crs='EPSG:32631',transform=transform,width=w,height=h,resampling=Resampling.nearest,dtype='float32',nodata=float('nan')) as vrt:
+                          return vrt.read(1,masked=True).filled(np.nan)
+          def png(name,arr):
+              p=out/name
+              Image.fromarray(np.nan_to_num(arr,nan=0).astype('uint8')).save(p)
+              return {'file':name,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()}
+          for sensor,url,collection in sources:
+              for label,period in windows.items():
+                  row={'sensor':sensor,'url':url,'collection':collection,'window':period}
+                  receipt['searches'].append(row)
+                  try:
+                      data=query(url,collection,period)
+                      (out/f'{sensor}-{label}-catalog.json').write_text(json.dumps(data,indent=2))
+                      items=data.get('features',[])
+                      items.sort(key=lambda f:f['properties'].get('datetime',''),reverse=True)
+                      row['items']=[{'id':f['id'],'datetime':f['properties'].get('datetime'),'cloud':f['properties'].get('eo:cloud_cover'),'orbit':f['properties'].get('sat:relative_orbit'),'assets':list(f['assets'])} for f in items]
+                      row['more_pages']=any(l.get('rel')=='next' for l in data.get('links',[]))
+                      print(sensor,label,json.dumps(row['items']),flush=True)
+                      # Recent: latest two radar acquisitions and up to three optical acquisitions;
+                      # historic: choose one radar look and lowest tile cloud optical look.
+                      if sensor=='S2':
+                          selected=items[:2] if label=='recent' else []
+                          if items:
+                              best=min(items,key=lambda f:f['properties'].get('eo:cloud_cover',100))
+                              if best not in selected: selected.append(best)
+                      else: selected=items[:2 if label=='recent' else 1]
+                      for idx,item in enumerate(selected):
+                          rec={'sensor':sensor,'period':label,'id':item['id'],'datetime':item['properties'].get('datetime'),'files':[]}
+                          receipt['crops'].append(rec)
+                          prefix=f'{sensor}-{label}-{idx}'
+                          try:
+                              if sensor=='S2':
+                                  red,green,blue=[band(item,k) for k in ('red','green','blue')]
+                                  scl=band(item,'scl')
+                                  good=np.isin(scl,[4,5,6,7])
+                                  rec['usable_scl_fraction']=float(good.mean())
+                                  rgb=np.stack([red,green,blue],axis=-1)
+                                  rec['files'].append(png(prefix+'-rgb.png',np.clip(rgb/3000,0,1)*255))
+                                  rec['files'].append(png(prefix+'-scl.png',scl*20))
+                                  swir=band(item,'swir16')
+                                  # Exploratory display only; raw DN offsets and panel mixing limit interpretation.
+                                  np.savez_compressed(out/(prefix+'-bands.npz'),red=red,green=green,blue=blue,swir16=swir,scl=scl)
+                              else:
+                                  vv=band(item,'vv')
+                                  db=10*np.log10(np.where(vv>0,vv,np.nan))
+                                  rec['files'].append(png(prefix+'-vv.png',np.clip((db+30)/30,0,1)*255))
+                                  np.savez_compressed(out/(prefix+'-bands.npz'),vv=vv)
+                              print('CROP',json.dumps(rec),flush=True)
+                          except Exception as exc:
+                              rec['error']=str(exc).split('?')[0][:300]
+                              print('CROP FAILED',rec['error'],flush=True)
+                  except Exception as exc:
+                      row['error']=str(exc).split('?')[0][:300]
+                      print('SEARCH FAILED',sensor,label,row['error'],flush=True)
+          (out/'receipt.json').write_text(json.dumps(receipt,indent=2))
+          print('RECEIPT',json.dumps(receipt),flush=True)
+          if not any(x['sensor']=='S2' and x['files'] and x['period']=='recent' for x in receipt['crops']) or not any(x['sensor']=='S1' and x['files'] and x['period']=='recent' for x in receipt['crops']):
+              raise SystemExit('Incomplete recent acquisition: require both sensors; no finding established.')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cleve-hill-evidence
+          path: evidence/
+          if-no-files-found: error
